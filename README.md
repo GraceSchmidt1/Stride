@@ -1,4 +1,4 @@
-# Cadence
+# Stride
 
 > Personal running coach and route planner powered by Strava, Nashville sidewalk data, and AI.
 
@@ -6,7 +6,7 @@
 
 ## What It Does
 
-Cadence is a web app that helps you run smarter. It generates routes from real sidewalk data, interprets your Strava history to track fitness progress, and acts as an AI coach — planning workouts, flagging trends, and keeping you motivated.
+Stride is a web app that helps you run smarter. It generates routes from real sidewalk data, interprets your Strava history to track fitness progress, and acts as an AI coach — planning workouts, flagging trends, and keeping you motivated.
 
 ---
 
@@ -61,8 +61,8 @@ See the [dev guide](./docs/dev-guide.md) for the full roadmap.
 ### Setup
 
 ```bash
-git clone https://github.com/your-username/cadence.git
-cd cadence
+git clone https://github.com/your-username/Stride.git
+cd Stride
 ```
 
 Copy the environment config and fill in your keys:
@@ -90,7 +90,7 @@ npx serve .
 ## Project Structure
 
 ```
-cadence/
+Stride/
 ├── index.html
 ├── docs/
 │   └── dev-guide.md       # Full development guide
