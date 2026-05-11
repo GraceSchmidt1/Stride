@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stride</title>
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- Turf.js (geospatial math) -->
+  <script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
+
+  <link rel="stylesheet" href="css/style.css" />
+
+  <!-- Default empty config — overridden by config.js when present.
+       Copy config.example.js → config.js and fill in your API keys. -->
+  <script>window.STRIDE_CONFIG = { stravaClientId: '', claudeApiKey: '' };</script>
+  <script src="config.js" onerror="console.warn('[Stride] config.js not found — Strava and Coach require API keys. See config.example.js.')"></script>
+</head>
+<body>
+
+  <!-- ── Top nav ── -->
+  <header class="app-header">
+    <span class="logo">Stride</span>
+    <nav class="tab-nav">
+      <button class="tab-btn active" data-tab="route">Route</button>
+      <button class="tab-btn" data-tab="dashboard">Dashboard</button>
+      <button class="tab-btn" data-tab="coach">Coach</button>
+      <button class="tab-btn" data-tab="segments">Segments</button>
+    </nav>
+    <button id="strava-auth-btn" class="btn-strava">Connect Strava</button>
+  </header>
+
+  <!-- ── Main content ── -->
+  <main class="app-main">
+
+    <!-- Route tab -->
+    <section id="tab-route" class="tab-panel active">
+      <div class="route-layout">
+        <aside class="route-controls panel">
+          <h2>Route Generator</h2>
+          <label>Start location
+            <input type="text" id="route-start" placeholder="Use my location" />
+          </label>
+          <label>Distance
+            <div class="distance-row">
+              <input type="number" id="route-distance" min="0.5" max="50" step="0.5" value="5" />
+              <select id="route-unit" class="unit-select">
+                <option value="mi">mi</option>
+                <option value="km">km</option>
+              </select>
+            </div>
+          </label>
+          <label class="toggle-row">
+            <span>Explore new paths</span>
+            <input type="checkbox" id="route-explore" />
+          </label>
+          <button id="generate-route-btn" class="btn-primary">Generate Route</button>
+          <button id="export-gpx-btn" class="btn-secondary" disabled>Export GPX</button>
+          <p id="route-info" class="route-info"></p>
+        </aside>
+        <div id="map" class="map-container"></div>
+      </div>
+    </section>
+
+    <!-- Dashboard tab -->
+    <section id="tab-dashboard" class="tab-panel">
+      <div class="dashboard-layout">
+        <h2>Progress Dashboard</h2>
+        <div class="metric-grid">
+          <div class="metric-card" id="metric-pace">
+            <span class="metric-label">Avg Pace</span>
+            <span class="metric-value">--:--</span>
+            <span class="metric-trend">—</span>
+          </div>
+          <div class="metric-card" id="metric-hr">
+            <span class="metric-label">Avg Heart Rate</span>
+            <span class="metric-value">-- bpm</span>
+            <span class="metric-trend">—</span>
+          </div>
+          <div class="metric-card" id="metric-mileage">
+            <span class="metric-label">Weekly Mileage</span>
+            <span class="metric-value">-- mi</span>
+            <span class="metric-trend">—</span>
+          </div>
+          <div class="metric-card" id="metric-long-run">
+            <span class="metric-label">Long Run</span>
+            <span class="metric-value">-- mi</span>
+            <span class="metric-trend">—</span>
+          </div>
+          <div class="metric-card" id="metric-vo2">
+            <span class="metric-label">VO₂ Max Est.</span>
+            <span class="metric-value">--</span>
+            <span class="metric-trend">—</span>
+          </div>
+        </div>
+        <div id="activity-list" class="activity-list">
+          <p class="empty-state">Connect Strava to load your activity history.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Coach tab -->
+    <section id="tab-coach" class="tab-panel">
+      <div class="coach-layout">
+        <div class="coach-messages" id="coach-messages">
+          <div class="coach-message coach-msg-system">
+            Hey! I'm your AI running coach. Ask me about your training, next workouts, or how you're progressing.
+          </div>
+        </div>
+        <form class="coach-input-row" id="coach-form">
+          <input
+            type="text"
+            id="coach-input"
+            class="coach-input"
+            placeholder="Ask your coach..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn-primary">Send</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Segments tab -->
+    <section id="tab-segments" class="tab-panel">
+      <div class="segments-layout panel">
+        <h2>Segment Farming</h2>
+        <p class="empty-state">Connect Strava to explore local segments and track your PRs.</p>
+        <div id="segment-list" class="segment-list"></div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- JS modules -->
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
