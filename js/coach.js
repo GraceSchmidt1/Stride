@@ -6,7 +6,7 @@ const CLAUDE_MODEL   = 'claude-sonnet-4-20250514';
 const CLAUDE_API_URL = 'https://api.anthropic.com/v1/messages';
 
 // Set claudeApiKey in config.js (copied from config.example.js). Never hardcode it here.
-const API_KEY = window.STRIDE_CONFIG?.claudeApiKey ?? '';
+let API_KEY = window.STRIDE_CONFIG?.claudeApiKey ?? '';
 
 const SYSTEM_PROMPT = `You are a personal running coach called Stride Coach. You are data-driven,
 encouraging, and direct. You have access to the user's recent Strava activity history (provided
@@ -49,8 +49,12 @@ export function setActivityContext(json) {
 
 async function sendToCoach(userMessage) {
   if (!API_KEY) {
-    appendMessage('assistant', 'Claude API key not configured. Copy config.example.js → config.js and set claudeApiKey.');
-    return;
+    API_KEY = prompt('Enter your Claude API key (stored only in this browser):')?.trim() ?? '';
+    if (!API_KEY) {
+      appendMessage('assistant', 'Claude API key not configured.');
+      return;
+    }
+    localStorage.setItem('stride_claude_key', API_KEY);
   }
 
   const systemPrompt = SYSTEM_PROMPT.replace('{{ACTIVITY_CONTEXT}}', activityContext);

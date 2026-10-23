@@ -14,9 +14,9 @@
 
   <link rel="stylesheet" href="css/style.css" />
 
-  <!-- Default empty config — overridden by config.js when present.
-       Copy config.example.js → config.js and fill in your API keys. -->
-  <script>window.STRIDE_CONFIG = { stravaClientId: '', claudeApiKey: '' };</script>
+  <!-- Default config (used on GitHub Pages) — overridden by config.js when present.
+       Strava client ID is public; the Claude key is entered in-browser and kept in localStorage. -->
+  <script>window.STRIDE_CONFIG = { stravaClientId: '238236', claudeApiKey: localStorage.getItem('stride_claude_key') || '' };</script>
   <script src="config.js" onerror="console.warn('[Stride] config.js not found — Strava and Coach require API keys. See config.example.js.')"></script>
 </head>
 <body>
