@@ -1,5 +1,6 @@
 // Progress dashboard — pulls Strava activity history and computes metrics
-import { isAuthenticated, getActivities } from './strava.js';
+import { isAuthenticated, getAllActivities } from './strava.js';
+import { setActivityContext } from './coach.js';
 
 const WEEKS_SHORT = 4;
 const WEEKS_LONG  = 8;
@@ -8,26 +9,32 @@ export async function initDashboard() {
   if (!isAuthenticated()) return;
 
   try {
-    const activities = await fetchAllActivities();
+    const activities = await getAllActivities();
     const runs = activities.filter(a => a.type === 'Run');
     renderMetrics(runs);
     renderActivityList(runs.slice(0, 20));
+    setActivityContext(coachSummary(runs));
   } catch (err) {
     console.error('Dashboard load failed:', err);
   }
 }
 
-async function fetchAllActivities() {
-  // TODO: add IndexedDB caching; only fetch activities newer than last cached
-  const results = [];
-  let page = 1;
-  while (true) {
-    const batch = await getActivities({ page, perPage: 100 });
-    if (!batch.length) break;
-    results.push(...batch);
-    page++;
-  }
-  return results;
+// Compact run list for the AI coach: last 8 weeks, only the fields it needs
+function coachSummary(runs) {
+  const since = Date.now() - WEEKS_LONG * 7 * 86400_000;
+  return runs
+    .filter(r => Date.parse(r.start_date) > since)
+    .map(r => ({
+      date: r.start_date_local?.slice(0, 10),
+      name: r.name,
+      miles: +(r.distance / 1609.34).toFixed(2),
+      moving_min: Math.round(r.moving_time / 60),
+      pace_min_per_mi: r.distance ? +((r.moving_time / 60) / (r.distance / 1609.34)).toFixed(2) : null,
+      elev_gain_ft: Math.round((r.total_elevation_gain ?? 0) * 3.281),
+      avg_hr: r.average_heartrate ?? null,
+      max_hr: r.max_heartrate ?? null,
+      workout_type: r.workout_type ?? null,
+    }));
 }
 
 function renderMetrics(runs) {

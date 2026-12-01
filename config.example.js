@@ -4,14 +4,13 @@
 //
 // Keys needed:
 //   stravaClientId — from https://www.strava.com/settings/api
-//   claudeApiKey   — from https://console.anthropic.com/
 //
 //   tokenProxyUrl  — URL of the deployed worker/ (see worker/README.md)
 //
-// Note: the Strava client secret is NOT stored here. It lives only in the
-// Cloudflare Worker as an encrypted secret.
+// Note: the Strava client secret and the Claude API key are NOT stored here.
+// They live only in the Cloudflare Worker as encrypted secrets.
 
 window.STRIDE_CONFIG = {
   stravaClientId:     'YOUR_STRAVA_CLIENT_ID',
   tokenProxyUrl:      'https://stride-strava-auth.YOUR_SUBDOMAIN.workers.dev',
-  claudeApiKey:   'YOUR_CLAUDE_API_KEY', };
+};

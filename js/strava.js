@@ -2,6 +2,8 @@
 // Docs: https://developers.strava.com/docs/authentication/
 //
 // Set stravaClientId in config.js (copied from config.example.js). Never hardcode it here.
+import { cacheGet, cacheSet } from './cache.js';
+
 const CLIENT_ID    = window.STRIDE_CONFIG?.stravaClientId ?? '';
 // Token exchange goes through the Cloudflare Worker in worker/, which holds the client secret.
 const TOKEN_PROXY_URL = window.STRIDE_CONFIG?.tokenProxyUrl ?? '';
@@ -86,6 +88,12 @@ async function freshToken() {
   return merged;
 }
 
+// Current (refreshed if needed) Strava access token, or null when not connected
+export async function getAccessToken() {
+  if (!getToken()) return null;
+  return (await freshToken()).access_token;
+}
+
 // ── API helpers ────────────────────────────────────────────────────────────
 
 const BASE = 'https://www.strava.com/api/v3';
@@ -105,31 +113,85 @@ async function apiFetch(path, params = {}) {
   return res.json();
 }
 
-// TODO: add IndexedDB caching layer to avoid hitting rate limits (100 req/15 min)
+// ── Cached reads ───────────────────────────────────────────────────────────
+// Strava allows 100 requests / 15 min. Everything below goes through IndexedDB
+// (js/cache.js), keyed per athlete so a different login never sees stale data.
+
+const MIN   = 60_000;
+const HOUR  = 60 * MIN;
+const DAY   = 24 * HOUR;
+
+function cacheKey(name) {
+  return `${getToken()?.athlete?.id ?? 'me'}:${name}`;
+}
+
+// GET with a time-to-live cache
+async function cachedFetch(name, path, params, ttl) {
+  const key = cacheKey(name);
+  const hit = await cacheGet(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.data;
+  const data = await apiFetch(path, params);
+  await cacheSet(key, { at: Date.now(), data });
+  return data;
+}
 
 export async function getAthlete() {
-  // GET /athlete
-  return apiFetch('/athlete');
+  return cachedFetch('athlete', '/athlete', {}, DAY);
 }
 
 export async function getActivities({ page = 1, perPage = 30, after } = {}) {
-  // GET /athlete/activities
+  // GET /athlete/activities — uncached; use getAllActivities() for the synced history
   const params = { page, per_page: perPage };
   if (after) params.after = after;
   return apiFetch('/athlete/activities', params);
 }
 
+const SYNC_COOLDOWN = 5 * MIN;  // don't re-check Strava on every page reload
+const FULL_RESYNC   = 7 * DAY;  // periodically refetch everything to pick up edits/deletions
+
+// Full activity history, newest first. After the first load only activities newer
+// than the latest cached one are fetched (usually a single request).
+export async function getAllActivities() {
+  const key = cacheKey('activities');
+  const cached = await cacheGet(key);
+  const now = Date.now();
+
+  if (cached && now - cached.syncedAt < SYNC_COOLDOWN) return cached.activities;
+
+  const incremental = cached && now - cached.fullSyncAt < FULL_RESYNC && cached.activities.length;
+  const after = incremental
+    ? Math.floor(Math.max(...cached.activities.map(a => Date.parse(a.start_date))) / 1000)
+    : undefined;
+
+  const fresh = [];
+  for (let page = 1; ; page++) {
+    const batch = await getActivities({ page, perPage: 100, after });
+    fresh.push(...batch);
+    if (batch.length < 100) break;
+  }
+
+  const byId = new Map((incremental ? cached.activities : []).map(a => [a.id, a]));
+  fresh.forEach(a => byId.set(a.id, a));
+  const activities = [...byId.values()].sort((a, b) => Date.parse(b.start_date) - Date.parse(a.start_date));
+
+  await cacheSet(key, {
+    activities,
+    syncedAt: now,
+    fullSyncAt: incremental ? cached.fullSyncAt : now,
+  });
+  return activities;
+}
+
 export async function getActivityStreams(id, keys = ['latlng', 'heartrate', 'velocity_smooth', 'cadence']) {
-  // GET /activities/{id}/streams
-  return apiFetch(`/activities/${id}/streams`, { keys: keys.join(','), key_by_type: true });
+  // Streams of a finished activity never change — cache for a long time
+  return cachedFetch(`streams:${id}:${keys.join(',')}`, `/activities/${id}/streams`,
+    { keys: keys.join(','), key_by_type: true }, 30 * DAY);
 }
 
 export async function getSegment(id) {
-  // GET /segments/{id}
-  return apiFetch(`/segments/${id}`);
+  return cachedFetch(`segment:${id}`, `/segments/${id}`, {}, DAY);
 }
 
 export async function getStarredSegments() {
-  // GET /segments/starred
-  return apiFetch('/segments/starred');
+  return cachedFetch('starred-segments', '/segments/starred', {}, HOUR);
 }

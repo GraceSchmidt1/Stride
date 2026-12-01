@@ -1,12 +1,9 @@
-// AI Coach — Claude API integration
-// Uses claude-sonnet-4-20250514 via Anthropic API
-//
-// TODO: move API key to a serverless proxy (Vercel/Netlify function) before sharing the app
-const CLAUDE_MODEL   = 'claude-sonnet-4-20250514';
-const CLAUDE_API_URL = 'https://api.anthropic.com/v1/messages';
+// AI Coach — Claude via the Stride worker proxy (worker/index.js)
+// The Anthropic API key lives only in the worker; requests are authorized with
+// the user's Strava token, so the coach requires a Strava connection.
+import { getAccessToken } from './strava.js';
 
-// Set claudeApiKey in config.js (copied from config.example.js). Never hardcode it here.
-let API_KEY = window.STRIDE_CONFIG?.claudeApiKey ?? '';
+const COACH_URL = (window.STRIDE_CONFIG?.tokenProxyUrl ?? '').replace(/\/$/, '') + '/coach';
 
 const SYSTEM_PROMPT = `You are a personal running coach called Stride Coach. You are data-driven,
 encouraging, and direct. You have access to the user's recent Strava activity history (provided
@@ -47,46 +44,35 @@ export function setActivityContext(json) {
   activityContext = JSON.stringify(json);
 }
 
+// Conversation so far, in Messages API shape. Assistant turns keep the full
+// content array the API returned so it can be sent back unchanged.
+const history = [];
+
 async function sendToCoach(userMessage) {
-  if (!API_KEY) {
-    API_KEY = prompt('Enter your Claude API key (stored only in this browser):')?.trim() ?? '';
-    if (!API_KEY) {
-      appendMessage('assistant', 'Claude API key not configured.');
-      return;
-    }
-    localStorage.setItem('stride_claude_key', API_KEY);
+  const token = await getAccessToken().catch(() => null);
+  if (!token) {
+    appendMessage('assistant', 'Connect Strava first — the coach uses your activity data.');
+    return;
   }
 
   const systemPrompt = SYSTEM_PROMPT.replace('{{ACTIVITY_CONTEXT}}', activityContext);
-
-  // TODO: maintain a proper conversation history array (not just single turn)
-  const body = {
-    model: CLAUDE_MODEL,
-    max_tokens: 1024,
-    system: systemPrompt,
-    messages: [{ role: 'user', content: userMessage }],
-  };
+  const messages = [...history, { role: 'user', content: userMessage }];
 
   try {
-    const res = await fetch(CLAUDE_API_URL, {
+    const res = await fetch(COACH_URL, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': API_KEY,
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true',
-      },
-      body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ system: systemPrompt, messages }),
     });
-
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error?.message || res.statusText);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    if (data.error) {                 // e.g. declined request — show it, don't add to history
+      appendMessage('assistant', data.error);
+      return;
     }
 
-    const data = await res.json();
-    const reply = data.content?.[0]?.text ?? '(empty response)';
-    appendMessage('assistant', reply);
+    history.push(messages.at(-1), { role: 'assistant', content: data.content });
+    appendMessage('assistant', data.text);
   } catch (err) {
     appendMessage('assistant', `Error: ${err.message}`);
     console.error('Coach API error:', err);

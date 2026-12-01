@@ -4,3 +4,5 @@ compatibility_date = "2025-01-01"
 
 [vars]
 ALLOWED_ORIGINS = "https://graceschmidt1.github.io,http://localhost:8000"
+# Strava athlete IDs allowed to use /coach (your ID is in your Strava profile URL)
+ALLOWED_ATHLETE_IDS = ""
