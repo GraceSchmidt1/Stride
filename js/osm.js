@@ -7,7 +7,12 @@
 
 import { haversine } from './graph.js';
 
-const OVERPASS_URL = 'https://overpass-api.de/api/interpreter';
+// Public Overpass instances, tried in order — the main one is often busy (429/504)
+const OVERPASS_URLS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+];
 
 // Routing cost multiplier per OSM highway type (1.0 = ideal, higher = avoid).
 // The multiplier is applied to edge weight in Dijkstra so the algorithm naturally
@@ -27,10 +32,16 @@ const ROAD_COST = {
   secondary_link: 1.9,
   primary:        3.0,
   primary_link:   3.0,
+  track:          1.2,
+  steps:          2.0,
 };
 
-// Completely excluded — interstates and major highways
-const EXCLUDED = new Set(['motorway', 'motorway_link', 'trunk', 'trunk_link']);
+// Service-road subtypes that are usually dead ends or parking lots
+const SERVICE_COST = { driveway: 2.5, parking_aisle: 2.5, 'drive-through': 3.0 };
+
+// Only these highway types are requested from Overpass (keeps the download small)
+const HIGHWAY_REGEX = `^(${Object.keys(ROAD_COST).join('|')})$`;
+const FOOT_OK = new Set(['yes', 'designated', 'permissive']);
 
 // Session-level cache: avoids repeat Overpass calls for the same area
 const sessionCache = new Map();
@@ -45,24 +56,34 @@ export async function fetchOSMGraph(lat, lng, radiusMetres) {
   const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)},${Math.round(radiusMetres)}`;
   if (sessionCache.has(cacheKey)) return sessionCache.get(cacheKey);
 
-  // Fetch all highway ways in the radius (server filters to any highway tag,
-  // we'll apply our own exclusion list after)
-  const query = `[out:json][timeout:30];
-way["highway"](around:${Math.round(radiusMetres)},${lat},${lng});
+  const query = `[out:json][timeout:40];
+way["highway"~"${HIGHWAY_REGEX}"](around:${Math.round(radiusMetres)},${lat},${lng});
 out geom;`;
 
-  const res = await fetch(OVERPASS_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: 'data=' + encodeURIComponent(query),
-  });
-
-  if (!res.ok) throw new Error(`Overpass API error: HTTP ${res.status}`);
-  const data = await res.json();
-
+  const data = await queryOverpass(query);
   const g = buildOSMGraph(data);
   sessionCache.set(cacheKey, g);
   return g;
+}
+
+async function queryOverpass(query) {
+  let lastErr;
+  for (const url of OVERPASS_URLS) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'data=' + encodeURIComponent(query),
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (res.ok) return await res.json();
+      lastErr = new Error(`Overpass API error: HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err.name === 'TimeoutError' ? new Error('Overpass API timed out') : err;
+    }
+    console.warn(`[Stride] ${url} failed (${lastErr.message}) — trying next server`);
+  }
+  throw new Error(`Couldn't load map data (${lastErr.message}). Try again in a minute.`);
 }
 
 export function clearOSMCache() {
@@ -100,13 +121,16 @@ function buildOSMGraph(osmData) {
   for (const way of osmData.elements ?? []) {
     if (way.type !== 'way') continue;
 
-    const highway = way.tags?.highway;
-    if (!highway || EXCLUDED.has(highway)) continue;
+    const tags    = way.tags ?? {};
+    const highway = tags.highway;
+    if (!highway || !(highway in ROAD_COST)) continue;
 
-    // Skip ways that explicitly bar foot traffic (private driveways, restricted access)
-    if (way.tags?.foot === 'no' || way.tags?.access === 'no') continue;
+    // Skip ways that bar foot traffic (private driveways, restricted access)
+    if (tags.foot === 'no' || tags.foot === 'private') continue;
+    if ((tags.access === 'no' || tags.access === 'private') && !FOOT_OK.has(tags.foot)) continue;
+    if (tags.area === 'yes') continue; // plaza outlines, not paths
 
-    const costMult = ROAD_COST[highway] ?? 2.5; // unknown type → low priority
+    const costMult = SERVICE_COST[tags.service] ?? ROAD_COST[highway];
     const geom     = way.geometry ?? [];
 
     for (let i = 0; i < geom.length - 1; i++) {
@@ -141,6 +165,27 @@ function buildOSMGraph(osmData) {
     node.edges = Array.from(best.values());
   }
 
+  keepLargestComponent(nodes);
   console.log(`[Stride] OSM road graph: ${nodes.size} nodes`);
   return nodes;
+}
+
+// Drop disconnected fragments (gated communities, parking lots, unmapped links)
+// so the start point can't snap onto an island the route can't leave.
+function keepLargestComponent(nodes) {
+  const seen = new Set();
+  let largest = [];
+  for (const id of nodes.keys()) {
+    if (seen.has(id)) continue;
+    const comp = [id];
+    seen.add(id);
+    for (let i = 0; i < comp.length; i++) {
+      for (const e of nodes.get(comp[i]).edges) {
+        if (!seen.has(e.to)) { seen.add(e.to); comp.push(e.to); }
+      }
+    }
+    if (comp.length > largest.length) largest = comp;
+  }
+  const keep = new Set(largest);
+  for (const id of [...nodes.keys()]) if (!keep.has(id)) nodes.delete(id);
 }

@@ -243,7 +243,10 @@ html, body {
   color: var(--text-muted);
   min-height: 18px;
   text-align: center;
+  white-space: pre-line;
 }
+
+.map-container { cursor: crosshair; }
 
 .map-container {
   flex: 1;

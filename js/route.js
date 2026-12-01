@@ -1,11 +1,15 @@
-// Route generation — loop-route Dijkstra on OSM road/path data via Overpass API.
+// Route generation — loop routes via Dijkstra on OSM road/path data (Overpass API).
 // Works for any location with OpenStreetMap coverage (Nashville, Kingsport, anywhere).
 import { nearestNode, haversine } from './graph.js';
 import { fetchOSMGraph } from './osm.js';
+import { isAuthenticated, getAllActivities } from './strava.js';
+
+const DEFAULT_CENTER = [36.1627, -86.7816]; // Nashville
 
 let map         = null;
 let routeLayer  = null;
 let startMarker = null;
+let startPoint  = null;   // { lat, lng } chosen by map click
 let currentRouteGeoJSON = null;
 
 // Track the previous route for variation on re-generation
@@ -15,7 +19,7 @@ let _prevKey      = '';   // serialized params key — reset avoidance when para
 // ── Leaflet map init ───────────────────────────────────────────────────────
 
 export function initMap() {
-  map = L.map('map').setView([36.1627, -86.7816], 13); // Nashville default view
+  map = L.map('map').setView(DEFAULT_CENTER, 13);
 
   // Esri dark gray canvas — no API key required (CARTO basemaps now require one)
   const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas';
@@ -29,6 +33,14 @@ export function initMap() {
     maxZoom: 19,
   }).addTo(map);
 
+  // Click the map to choose a start point
+  map.on('click', e => {
+    startPoint = { lat: e.latlng.lat, lng: e.latlng.lng };
+    document.getElementById('route-start').value = `${startPoint.lat.toFixed(5)}, ${startPoint.lng.toFixed(5)}`;
+    placeStartMarker(startPoint.lat, startPoint.lng, false);
+  });
+  document.getElementById('route-start').addEventListener('input', () => { startPoint = null; });
+
   document.getElementById('generate-route-btn').addEventListener('click', onGenerateRoute);
   document.getElementById('export-gpx-btn').addEventListener('click', onExportGPX);
 }
@@ -40,37 +52,42 @@ async function onGenerateRoute() {
   setRouteInfo('');
 
   try {
-    btn.textContent = 'Starting…';
     btn.disabled = true;
+    btn.textContent = 'Finding start…';
 
     const distInput = parseFloat(document.getElementById('route-distance').value) || 5;
     const unit      = document.getElementById('route-unit').value; // 'mi' or 'km'
     const explore   = document.getElementById('route-explore').checked;
     const targetM   = unit === 'km' ? distInput * 1000 : distInput * 1609.34;
 
-    const { lat, lng } = await resolveStartLatLng();
-    placeStartMarker(lat, lng);
+    const { lat, lng, note } = await resolveStartLatLng();
+    placeStartMarker(lat, lng, true);
 
     btn.textContent = 'Fetching road data…';
 
-    // Radius covers roughly the diameter of the expected loop.
-    // OSM is queried fresh for every location so this works anywhere.
-    const radius  = Math.min(10000, Math.max(2000, targetM * 0.6));
+    // A loop's farthest point is at most ~40% of its length from the start;
+    // the extra margin gives the return leg room to take different streets.
+    const radius   = Math.min(10000, Math.max(1500, targetM * 0.45));
     const osmGraph = await fetchOSMGraph(lat, lng, radius);
     const startId  = nearestNode(lat, lng, osmGraph);
+    if (!startId) throw new Error('No runnable roads or paths found near this location.');
 
-    if (!startId) throw new Error('No roads found near this location.');
+    let ranEdge = null;
+    if (explore) {
+      btn.textContent = 'Checking your run history…';
+      ranEdge = await buildRanEdgeTest();
+    }
 
     btn.textContent = 'Building route…';
+    await new Promise(r => setTimeout(r)); // let the button label paint before heavy work
 
-    // Pass previous route segments when params haven't changed so Dijkstra
-    // avoids those edges and produces a distinct loop.
-    const paramsKey = `${lat.toFixed(4)},${lng.toFixed(4)},${targetM.toFixed(0)}`;
+    // Pass previous route segments when params haven't changed so the new loop
+    // avoids those streets.
+    const paramsKey = `${lat.toFixed(4)},${lng.toFixed(4)},${targetM.toFixed(0)},${explore}`;
     const avoidSegs = paramsKey === _prevKey ? _prevSegments : null;
 
-    const result = generateRoute(osmGraph, startId, targetM, { explore, avoidSegs });
-
-    if (!result) throw new Error('Could not build a loop route — try adjusting the distance.');
+    const result = generateRoute(osmGraph, startId, targetM, { avoidSegs, ranEdge });
+    if (!result) throw new Error('Could not build a loop route here — try a different distance or start.');
 
     const { geojson, segments } = result;
     _prevKey      = paramsKey;
@@ -80,9 +97,12 @@ async function onGenerateRoute() {
     currentRouteGeoJSON = geojson;
     document.getElementById('export-gpx-btn').disabled = false;
 
-    const km = (geojson.properties.distanceMetres / 1000).toFixed(2);
-    const mi = (geojson.properties.distanceMetres / 1609.34).toFixed(2);
-    setRouteInfo(`${mi} mi · ${km} km`);
+    const metres = geojson.properties.distanceMetres;
+    const parts = [`${(metres / 1609.34).toFixed(2)} mi · ${(metres / 1000).toFixed(2)} km`];
+    if (ranEdge) parts.push(`${Math.round(newStreetShare(segments, ranEdge) * 100)}% streets you haven't run`);
+    else if (explore) parts.push('Connect Strava to explore new streets');
+    if (note) parts.push(note);
+    setRouteInfo(parts.join('\n'));
 
   } catch (err) {
     console.error('[Stride] Route generation failed:', err);
@@ -93,30 +113,51 @@ async function onGenerateRoute() {
   }
 }
 
+// Start point priority: map click → typed coordinates → typed address → GPS → map center
 async function resolveStartLatLng() {
-  const input = document.getElementById('route-start').value.trim();
+  if (startPoint) return startPoint;
 
-  if (!input) {
-    return new Promise(resolve =>
-      navigator.geolocation.getCurrentPosition(
-        pos => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
-        ()  => resolve({ lat: 36.1627, lng: -86.7816 }),
-        { timeout: 5000 }
-      )
-    );
+  const input = document.getElementById('route-start').value.trim();
+  if (input) {
+    const m = input.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if (m && Math.abs(+m[1]) <= 90 && Math.abs(+m[2]) <= 180) return { lat: +m[1], lng: +m[2] };
+    return geocode(input);
   }
 
-  // TODO: geocode typed address via Nominatim or Mapbox
-  return { lat: 36.1627, lng: -86.7816 };
+  const pos = await new Promise(resolve =>
+    navigator.geolocation
+      ? navigator.geolocation.getCurrentPosition(p => resolve(p), () => resolve(null), { timeout: 8000 })
+      : resolve(null)
+  );
+  if (pos) return { lat: pos.coords.latitude, lng: pos.coords.longitude };
+
+  const c = map.getCenter();
+  return { lat: c.lat, lng: c.lng, note: "Couldn't get your location — started from the map center." };
 }
 
-function placeStartMarker(lat, lng) {
+// Address → lat/lng via OpenStreetMap Nominatim (free; max 1 request/second)
+async function geocode(query) {
+  const b = map.getBounds();
+  const params = new URLSearchParams({
+    q: query, format: 'jsonv2', limit: '1',
+    viewbox: [b.getWest(), b.getNorth(), b.getEast(), b.getSouth()].join(','), // prefer results near the map view
+  });
+  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params}`, {
+    headers: { 'Accept-Language': navigator.language || 'en' },
+  });
+  if (!res.ok) throw new Error(`Address lookup failed (HTTP ${res.status}).`);
+  const [hit] = await res.json();
+  if (!hit) throw new Error(`Couldn't find "${query}". Try a fuller address, or click the map.`);
+  return { lat: +hit.lat, lng: +hit.lon };
+}
+
+function placeStartMarker(lat, lng, recenter) {
   if (startMarker) map.removeLayer(startMarker);
   startMarker = L.circleMarker([lat, lng], {
     radius: 9, color: '#fff', weight: 2,
     fillColor: '#fc4c02', fillOpacity: 1,
   }).addTo(map).bindPopup('Start');
-  map.setView([lat, lng], 15);
+  if (recenter) map.setView([lat, lng], Math.max(map.getZoom(), 14));
 }
 
 function displayRoute(geojson) {
@@ -132,10 +173,104 @@ function setRouteInfo(text) {
   if (el) el.textContent = text;
 }
 
+// ── GPX export ─────────────────────────────────────────────────────────────
+
 function onExportGPX() {
   if (!currentRouteGeoJSON) return;
-  // TODO: convert GeoJSON LineString to GPX and trigger download
-  console.warn('[Stride] GPX export not yet implemented');
+  const metres = currentRouteGeoJSON.properties.distanceMetres;
+  const name   = `Stride loop ${(metres / 1609.34).toFixed(1)} mi`;
+  const blob   = new Blob([toGPX(currentRouteGeoJSON, name)], { type: 'application/gpx+xml' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `stride-loop-${(metres / 1609.34).toFixed(1)}mi.gpx`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+export function toGPX(geojson, name) {
+  const pts = geojson.geometry.coordinates
+    .map(([lng, lat]) => `      <trkpt lat="${lat.toFixed(6)}" lon="${lng.toFixed(6)}"/>`)
+    .join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Stride" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata><name>${name}</name><time>${new Date().toISOString()}</time></metadata>
+  <trk>
+    <name>${name}</name>
+    <type>running</type>
+    <trkseg>
+${pts}
+    </trkseg>
+  </trk>
+</gpx>
+`;
+}
+
+// ── Explore mode: which streets have you already run? ──────────────────────
+//
+// Decodes each Strava activity's summary polyline onto a ~28 m grid. An edge
+// counts as "run" when its midpoint falls in a visited cell.
+
+const CELL = 0.00025; // degrees
+
+const cellKey = (lat, lng) => `${Math.round(lat / CELL)},${Math.round(lng / CELL)}`;
+
+async function buildRanEdgeTest() {
+  if (!isAuthenticated()) return null;
+  let activities;
+  try {
+    activities = await getAllActivities();
+  } catch (err) {
+    console.warn('[Stride] Could not load run history for explore mode:', err);
+    return null;
+  }
+
+  const cells = new Set();
+  for (const a of activities) {
+    const poly = a.map?.summary_polyline;
+    if (!poly || !['Run', 'Walk', 'Hike', 'TrailRun'].includes(a.sport_type ?? a.type)) continue;
+    const pts = decodePolyline(poly);
+    for (let i = 1; i < pts.length; i++) {
+      // Summary polylines are simplified, so fill in points between vertices
+      const [lat1, lng1] = pts[i - 1], [lat2, lng2] = pts[i];
+      const steps = Math.ceil(haversine(lat1, lng1, lat2, lng2) / 10);
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        cells.add(cellKey(lat1 + (lat2 - lat1) * t, lng1 + (lng2 - lng1) * t));
+      }
+    }
+  }
+  if (!cells.size) return null;
+
+  return edge => {
+    const [[lng1, lat1], [lng2, lat2]] = edge.coords;
+    return cells.has(cellKey((lat1 + lat2) / 2, (lng1 + lng2) / 2));
+  };
+}
+
+// Google encoded polyline → [[lat, lng], …]
+export function decodePolyline(str) {
+  const out = [];
+  let i = 0, lat = 0, lng = 0;
+  while (i < str.length) {
+    for (const which of [0, 1]) {
+      let shift = 0, result = 0, b;
+      do { b = str.charCodeAt(i++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+      const delta = result & 1 ? ~(result >> 1) : result >> 1;
+      if (which === 0) lat += delta; else lng += delta;
+    }
+    out.push([lat / 1e5, lng / 1e5]);
+  }
+  return out;
+}
+
+function newStreetShare(segments, ranEdge) {
+  let fresh = 0, total = 0;
+  for (const { edge } of segments) {
+    const d = edge.realDist ?? edge.weight;
+    total += d;
+    if (!ranEdge(edge)) fresh += d;
+  }
+  return total ? fresh / total : 0;
 }
 
 // ── Min-heap priority queue ────────────────────────────────────────────────
@@ -187,8 +322,13 @@ class MinHeap {
 // OSM edges carry both `weight` (cost) and `realDist` (metres).
 // Sidewalk edges carry only `weight` which equals real metres, so
 // `edge.realDist ?? edge.weight` always yields the correct metre value.
+//
+// Options:
+//   penalties — Map<"from→to", extra cost> for specific edges
+//   extraCost — (edge) => extra cost, applied to every edge (explore mode)
+//   target    — stop as soon as this node is settled (point-to-point search)
 
-function dijkstra(graph, startId, penalties = new Map()) {
+function dijkstra(graph, startId, { penalties = new Map(), extraCost = null, target = null } = {}) {
   const cost     = new Map([[startId, 0]]);
   const realDist = new Map([[startId, 0]]);
   const prev     = new Map();
@@ -200,6 +340,7 @@ function dijkstra(graph, startId, penalties = new Map()) {
     const { id, cost: c } = heap.pop();
     if (visited.has(id)) continue;
     visited.add(id);
+    if (id === target) break;
 
     const node = graph.get(id);
     if (!node) continue;
@@ -207,8 +348,8 @@ function dijkstra(graph, startId, penalties = new Map()) {
     for (const edge of node.edges) {
       if (visited.has(edge.to)) continue;
 
-      const penalty  = penalties.get(`${id}→${edge.to}`) ?? 0;
-      const newCost  = c + edge.weight + penalty;
+      const penalty = (penalties.get(`${id}→${edge.to}`) ?? 0) + (extraCost ? extraCost(edge) : 0);
+      const newCost = c + edge.weight + penalty;
 
       if (!cost.has(edge.to) || newCost < cost.get(edge.to)) {
         cost.set(edge.to, newCost);
@@ -240,13 +381,13 @@ function pathDistance(segments) {
   return segments.reduce((sum, s) => sum + (s.edge.realDist ?? s.edge.weight), 0);
 }
 
-// Penalise outbound edges 8× so the return leg prefers different streets.
-// Not impossible — avoids dead ends where the only route back is the same road.
-function buildPenalties(segments) {
+// Penalise a set of edges (both directions) by `factor` × their weight.
+// Not Infinity, so dead ends where the only way back is the same road still resolve.
+function edgePenalties(segments, factor) {
   const map = new Map();
   for (const { fromId, toId, edge } of segments) {
-    map.set(`${fromId}→${toId}`, edge.weight * 8);
-    map.set(`${toId}→${fromId}`, edge.weight * 8);
+    map.set(`${fromId}→${toId}`, edge.weight * factor);
+    map.set(`${toId}→${fromId}`, edge.weight * factor);
   }
   return map;
 }
@@ -258,85 +399,91 @@ function mergePenalties(p1, p2) {
   return merged;
 }
 
-// Build avoidance penalties from a previous route's segments (12× weight).
-// Strong enough to route around them; not Infinity so dead-ends still resolve.
-function buildAvoidancePenalties(segments) {
-  const map = new Map();
-  for (const { fromId, toId, edge } of segments) {
-    map.set(`${fromId}→${toId}`, edge.weight * 12);
-    map.set(`${toId}→${fromId}`, edge.weight * 12);
-  }
-  return map;
+function bearing(from, to) {
+  return Math.atan2(to.lng - from.lng, to.lat - from.lat);
+}
+
+function angleDiff(a, b) {
+  const d = Math.abs(a - b) % (2 * Math.PI);
+  return d > Math.PI ? 2 * Math.PI - d : d;
 }
 
 // ── Loop-route generation ──────────────────────────────────────────────────
 //
-// 1. Dijkstra from start with avoidance penalties for the previous route's edges
-//    (12× weight) → cost and real-metre distances to every reachable node.
-// 2. Filter to turnaround candidates in [30%, 70%] of half-target real metres.
-// 3. Rank by geographic distance from start (desc) for open, varied loops.
-// 4. Try top 30 candidates. For each:
-//      a. Reconstruct outbound path.
-//      b. Merge outbound penalties (×8) with avoidance penalties for return leg.
-//      c. Dijkstra from turnaround → start.
-//      d. Score by |totalMetres − target| in metres.
-// 5. Accept the first route within ±0.05 mi (~80 m); otherwise return best found.
+// 1. Dijkstra from start (avoiding the previous route's streets, and in explore
+//    mode streets already run) → real-metre distance to every reachable node.
+// 2. Every node 20–55% of the target away (by route) is a turnaround candidate.
+// 3. Pick the candidate whose predicted loop length — outbound × (1 + return
+//    ratio) — is closest to the target, nudged toward a random compass
+//    direction so repeated generations head different ways.
+// 4. Route back from the turnaround with the outbound streets penalised 8×,
+//    so the return takes different streets and forms a loop.
+// 5. Update the return ratio from what actually happened and repeat until the
+//    loop is within tolerance (2% of target, min 80 m) or attempts run out.
 
-export function generateRoute(graph, startNodeId, targetMetres, { explore = false, avoidSegs = null } = {}) {
-  const TOLERANCE_M = 0.05 * 1609.34; // ~80 m (±0.05 mi)
+const ATTEMPTS        = 24;
+const DIRECTION_BIAS  = 0.15; // how strongly the random heading steers candidate choice
+const EXPLORE_PENALTY = 1.0;  // already-run streets cost 2× in explore mode
 
-  const avoidPenalties = avoidSegs ? buildAvoidancePenalties(avoidSegs) : new Map();
-  const { realDist: outRealDist, prev: outPrev } = dijkstra(graph, startNodeId, avoidPenalties);
+export function generateRoute(graph, startNodeId, targetMetres,
+                              { avoidSegs = null, ranEdge = null, random = Math.random } = {}) {
+  const tolerance = Math.max(80, targetMetres * 0.02);
+  const extraCost = ranEdge ? (edge => (ranEdge(edge) ? edge.weight * EXPLORE_PENALTY : 0)) : null;
+  const avoid     = avoidSegs ? edgePenalties(avoidSegs, 12) : new Map();
 
-  const half = targetMetres / 2;
-  const lo   = half * 0.30;
-  const hi   = half * 0.70;
+  const { realDist: outDist, prev: outPrev } = dijkstra(graph, startNodeId, { penalties: avoid, extraCost });
 
-  const startNode  = graph.get(startNodeId);
+  const start = graph.get(startNodeId);
   const candidates = [];
-
-  for (const [id, rd] of outRealDist) {
-    if (rd < lo || rd > hi) continue;
-    const node    = graph.get(id);
-    const geoDist = haversine(startNode.lat, startNode.lng, node.lat, node.lng);
-    candidates.push({ id, geoDist });
+  for (const [id, d] of outDist) {
+    if (d < targetMetres * 0.2 || d > targetMetres * 0.55) continue;
+    const node = graph.get(id);
+    candidates.push({ id, d, node, dir: bearing(start, node) });
   }
+  if (!candidates.length) return null;
 
-  if (candidates.length === 0) return null;
+  const heading = random() * 2 * Math.PI;
+  let returnRatio = 1.2;   // return leg length ÷ outbound length; learned below
+  const tried = [];
+  let best = null;
 
-  candidates.sort((a, b) => b.geoDist - a.geoDist);
-
-  const TOP_N = 30;
-  let bestRoute = null;
-  let bestScore = Infinity;
-
-  for (const candidate of candidates.slice(0, TOP_N)) {
-    const outbound = reconstructPath(outPrev, startNodeId, candidate.id);
-    if (!outbound || outbound.length === 0) continue;
-
-    const outMetres = pathDistance(outbound);
-    // Merge outbound-avoidance with previous-route-avoidance for the return leg
-    const penalties = mergePenalties(buildPenalties(outbound), avoidPenalties);
-
-    const { prev: retPrev } = dijkstra(graph, candidate.id, penalties);
-    const returnPath = reconstructPath(retPrev, candidate.id, startNodeId);
-    if (!returnPath || returnPath.length === 0) continue;
-
-    const totalMetres = outMetres + pathDistance(returnPath);
-    const score       = Math.abs(totalMetres - targetMetres);
-
-    if (score < bestScore) {
-      bestScore = score;
-      bestRoute = { outbound, returnPath, totalMetres };
+  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    // Choose the most promising untried candidate (skip ones next to earlier tries)
+    let pick = null, pickScore = Infinity;
+    for (const c of candidates) {
+      const score = Math.abs(c.d * (1 + returnRatio) - targetMetres) / targetMetres
+                  + DIRECTION_BIAS * angleDiff(c.dir, heading) / Math.PI;
+      if (score >= pickScore) continue;
+      if (tried.some(t => haversine(t.lat, t.lng, c.node.lat, c.node.lng) < 60)) continue;
+      pick = c; pickScore = score;
     }
+    if (!pick) break;
+    tried.push(pick.node);
 
-    if (score <= TOLERANCE_M) break;
+    const outbound = reconstructPath(outPrev, startNodeId, pick.id);
+    if (!outbound?.length) continue;
+    const outMetres = pathDistance(outbound);
+
+    const penalties = mergePenalties(edgePenalties(outbound, 8), avoid);
+    const { prev: retPrev } = dijkstra(graph, pick.id, { penalties, extraCost, target: startNodeId });
+    const returnPath = reconstructPath(retPrev, pick.id, startNodeId);
+    if (!returnPath?.length) continue;
+
+    const retMetres   = pathDistance(returnPath);
+    const totalMetres = outMetres + retMetres;
+    const error       = Math.abs(totalMetres - targetMetres);
+
+    if (!best || error < best.error) best = { outbound, returnPath, totalMetres, error };
+    if (error <= tolerance) break;
+
+    // Smoothly learn how much longer the return leg runs than the outbound
+    returnRatio = 0.5 * returnRatio + 0.5 * (retMetres / outMetres);
   }
 
-  if (!bestRoute) return null;
+  if (!best) return null;
 
-  const allSegments = [...bestRoute.outbound, ...bestRoute.returnPath];
-  return { geojson: buildGeoJSON(graph, startNodeId, bestRoute), segments: allSegments };
+  const allSegments = [...best.outbound, ...best.returnPath];
+  return { geojson: buildGeoJSON(graph, startNodeId, best), segments: allSegments };
 }
 
 function buildGeoJSON(graph, startNodeId, { outbound, returnPath, totalMetres }) {
@@ -344,10 +491,7 @@ function buildGeoJSON(graph, startNodeId, { outbound, returnPath, totalMetres })
   const start  = graph.get(startNodeId);
   coords.push([start.lng, start.lat]);
 
-  for (const seg of outbound) {
-    for (const c of seg.edge.coords.slice(1)) coords.push(c);
-  }
-  for (const seg of returnPath) {
+  for (const seg of [...outbound, ...returnPath]) {
     for (const c of seg.edge.coords.slice(1)) coords.push(c);
   }
 
