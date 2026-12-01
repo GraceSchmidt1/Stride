@@ -34,11 +34,8 @@ export function initMap() {
   }).addTo(map);
 
   // Click the map to choose a start point
-  map.on('click', e => {
-    startPoint = { lat: e.latlng.lat, lng: e.latlng.lng };
-    document.getElementById('route-start').value = `${startPoint.lat.toFixed(5)}, ${startPoint.lng.toFixed(5)}`;
-    placeStartMarker(startPoint.lat, startPoint.lng, false);
-  });
+  map.on('click', e => setStartPoint(e.latlng.lat, e.latlng.lng, false));
+  document.getElementById('locate-btn').addEventListener('click', onLocate);
   document.getElementById('route-start').addEventListener('input', () => { startPoint = null; });
 
   document.getElementById('generate-route-btn').addEventListener('click', onGenerateRoute);
@@ -46,6 +43,49 @@ export function initMap() {
 }
 
 // ── UI handlers ────────────────────────────────────────────────────────────
+
+function setStartPoint(lat, lng, recenter) {
+  startPoint = { lat, lng };
+  document.getElementById('route-start').value = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+  placeStartMarker(lat, lng, recenter);
+}
+
+async function onLocate() {
+  const btn = document.getElementById('locate-btn');
+  btn.disabled = true;
+  setRouteInfo('Getting your location — allow access if your browser asks…');
+  try {
+    const { lat, lng } = await getCurrentLocation();
+    setStartPoint(lat, lng, true);
+    setRouteInfo('');
+  } catch (err) {
+    setRouteInfo('⚠ ' + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// Browser geolocation with a hard time limit. The API's own `timeout` only
+// starts after the permission prompt is answered, so an ignored prompt — or a
+// browser macOS hasn't given Location Services access — could otherwise hang forever.
+function getCurrentLocation(limitMs = 12_000) {
+  if (!navigator.geolocation) return Promise.reject(new Error('This browser has no location support.'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(
+      'Location timed out. Check the browser asked for permission, and that macOS ' +
+      'System Settings → Privacy & Security → Location Services is on for your browser.')), limitMs);
+    navigator.geolocation.getCurrentPosition(
+      pos => { clearTimeout(timer); resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }); },
+      err => {
+        clearTimeout(timer);
+        reject(new Error(err.code === err.PERMISSION_DENIED
+          ? 'Location access is blocked. Allow it in the address bar\'s site settings (and in macOS Location Services), or click the map.'
+          : 'Your location is unavailable right now — type an address or click the map.'));
+      },
+      { timeout: 10_000, maximumAge: 5 * 60_000 },
+    );
+  });
+}
 
 async function onGenerateRoute() {
   const btn = document.getElementById('generate-route-btn');
@@ -64,11 +104,21 @@ async function onGenerateRoute() {
     placeStartMarker(lat, lng, true);
 
     btn.textContent = 'Fetching road data…';
+    const t0 = Date.now();
+    let lastMsg = 'Downloading road data…';
+    const progress = msg => setRouteInfo(`${msg} ${Math.round((Date.now() - t0) / 1000)}s`);
+    const ticker = setInterval(() => progress(lastMsg), 1000);
 
     // A loop's farthest point is at most ~40% of its length from the start;
     // the extra margin gives the return leg room to take different streets.
     const radius   = Math.min(10000, Math.max(1500, targetM * 0.45));
-    const osmGraph = await fetchOSMGraph(lat, lng, radius);
+    let osmGraph;
+    try {
+      osmGraph = await fetchOSMGraph(lat, lng, radius, { onProgress: m => progress(lastMsg = m) });
+    } finally {
+      clearInterval(ticker);
+      setRouteInfo('');
+    }
     const startId  = nearestNode(lat, lng, osmGraph);
     if (!startId) throw new Error('No runnable roads or paths found near this location.');
 
@@ -124,15 +174,14 @@ async function resolveStartLatLng() {
     return geocode(input);
   }
 
-  const pos = await new Promise(resolve =>
-    navigator.geolocation
-      ? navigator.geolocation.getCurrentPosition(p => resolve(p), () => resolve(null), { timeout: 8000 })
-      : resolve(null)
-  );
-  if (pos) return { lat: pos.coords.latitude, lng: pos.coords.longitude };
-
-  const c = map.getCenter();
-  return { lat: c.lat, lng: c.lng, note: "Couldn't get your location — started from the map center." };
+  setRouteInfo('Getting your location — allow access if your browser asks…');
+  try {
+    const { lat, lng } = await getCurrentLocation();
+    return { lat, lng };
+  } catch (err) {
+    const c = map.getCenter();
+    return { lat: c.lat, lng: c.lng, note: `${err.message}\nStarted from the map center instead.` };
+  }
 }
 
 // Address → lat/lng via OpenStreetMap Nominatim (free; max 1 request/second)

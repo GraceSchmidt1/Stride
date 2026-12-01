@@ -6,6 +6,7 @@
 // streets, footways, and paths when alternatives exist.
 
 import { haversine } from './graph.js';
+import { cacheGet, cacheSet } from './cache.js';
 
 // Public Overpass instances, tried in order — the main one is often busy (429/504)
 const OVERPASS_URLS = [
@@ -43,8 +44,11 @@ const SERVICE_COST = { driveway: 2.5, parking_aisle: 2.5, 'drive-through': 3.0 }
 const HIGHWAY_REGEX = `^(${Object.keys(ROAD_COST).join('|')})$`;
 const FOOT_OK = new Set(['yes', 'designated', 'permissive']);
 
-// Session-level cache: avoids repeat Overpass calls for the same area
+// In-memory graphs for this page load, plus raw road data in IndexedDB so a
+// reload (or a second visit) doesn't download the same area again
 const sessionCache = new Map();
+const STORED_TTL   = 14 * 24 * 60 * 60 * 1000; // road networks rarely change
+const SERVER_TIMEOUT = 25_000;
 
 // ── Public API ─────────────────────────────────────────────────────────────
 
@@ -52,38 +56,52 @@ const sessionCache = new Map();
  * Fetch an OSM road graph within `radiusMetres` of [lat, lng].
  * Returns a Map<nodeId, {lat, lng, edges}> in the same format as graph.js.
  */
-export async function fetchOSMGraph(lat, lng, radiusMetres) {
+export async function fetchOSMGraph(lat, lng, radiusMetres, { onProgress = () => {} } = {}) {
   const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)},${Math.round(radiusMetres)}`;
   if (sessionCache.has(cacheKey)) return sessionCache.get(cacheKey);
 
-  const query = `[out:json][timeout:40];
+  let elements;
+  const stored = await cacheGet(`osm:${cacheKey}`);
+  if (stored && Date.now() - stored.at < STORED_TTL) {
+    elements = stored.elements;
+  } else {
+    const query = `[out:json][timeout:25];
 way["highway"~"${HIGHWAY_REGEX}"](around:${Math.round(radiusMetres)},${lat},${lng});
 out geom;`;
+    const data = await queryOverpass(query, onProgress);
+    // Keep only what graph building needs, to keep the stored copy small
+    elements = (data.elements ?? []).filter(e => e.type === 'way').map(({ type, tags, geometry }) => ({
+      type, geometry,
+      tags: { highway: tags?.highway, foot: tags?.foot, access: tags?.access, area: tags?.area, service: tags?.service },
+    }));
+    await cacheSet(`osm:${cacheKey}`, { at: Date.now(), elements });
+  }
 
-  const data = await queryOverpass(query);
-  const g = buildOSMGraph(data);
+  const g = buildOSMGraph({ elements });
   sessionCache.set(cacheKey, g);
   return g;
 }
 
-async function queryOverpass(query) {
+async function queryOverpass(query, onProgress) {
   let lastErr;
-  for (const url of OVERPASS_URLS) {
+  for (const [i, url] of OVERPASS_URLS.entries()) {
+    onProgress(`Downloading road data${i ? ` (backup server ${i})` : ''}…`);
     try {
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'data=' + encodeURIComponent(query),
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(SERVER_TIMEOUT),
       });
       if (res.ok) return await res.json();
-      lastErr = new Error(`Overpass API error: HTTP ${res.status}`);
+      lastErr = new Error(`HTTP ${res.status}`);
     } catch (err) {
-      lastErr = err.name === 'TimeoutError' ? new Error('Overpass API timed out') : err;
+      lastErr = err.name === 'TimeoutError' ? new Error('timed out') : err;
     }
     console.warn(`[Stride] ${url} failed (${lastErr.message}) — trying next server`);
   }
-  throw new Error(`Couldn't load map data (${lastErr.message}). Try again in a minute.`);
+  throw new Error(`Couldn't download road data from OpenStreetMap (${lastErr.message}). ` +
+    'If https://overpass-api.de/api/status doesn\'t load in your browser, your network is blocking it.');
 }
 
 export function clearOSMCache() {

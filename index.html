@@ -12,6 +12,7 @@
   <!-- Turf.js (geospatial math) -->
   <script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
 
+  <link rel="icon" href="icon.jpeg" />
   <link rel="stylesheet" href="css/style.css" />
 
   <!-- Default config (used on GitHub Pages) — overridden by config.js when present.
@@ -43,7 +44,10 @@
         <aside class="route-controls panel">
           <h2>Route Generator</h2>
           <label>Start location
-            <input type="text" id="route-start" placeholder="My location, an address, or click the map" />
+            <div class="distance-row">
+              <input type="text" id="route-start" placeholder="My location, an address, or click the map" />
+              <button type="button" id="locate-btn" class="btn-secondary locate-btn" title="Use my current location" aria-label="Use my current location">◎</button>
+            </div>
           </label>
           <label>Distance
             <div class="distance-row">

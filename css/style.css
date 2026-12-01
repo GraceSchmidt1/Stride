@@ -223,7 +223,10 @@ html, body {
   gap: 6px;
 }
 
-.distance-row input[type="number"] { flex: 1; }
+.distance-row input[type="number"],
+.distance-row input[type="text"] { flex: 1; min-width: 0; }
+
+.locate-btn { width: auto; padding: 0 12px; font-size: 16px; }
 
 .unit-select {
   background: var(--surface-2);
