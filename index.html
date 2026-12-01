@@ -57,11 +57,17 @@
                 <option value="km">km</option>
               </select>
             </div>
+            <button type="button" id="typical-distance-btn" class="link-btn" hidden></button>
           </label>
           <label class="toggle-row">
             <span title="Prefer streets you haven't run on Strava">Explore new streets</span>
             <input type="checkbox" id="route-explore" />
           </label>
+          <label class="toggle-row">
+            <span>Show my past runs</span>
+            <input type="checkbox" id="route-history" />
+          </label>
+          <p id="route-strava" class="route-strava"></p>
           <button id="generate-route-btn" class="btn-primary">Generate Route</button>
           <button id="export-gpx-btn" class="btn-secondary" disabled>Export GPX</button>
           <p id="route-info" class="route-info"></p>

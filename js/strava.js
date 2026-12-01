@@ -2,7 +2,7 @@
 // Docs: https://developers.strava.com/docs/authentication/
 //
 // Set stravaClientId in config.js (copied from config.example.js). Never hardcode it here.
-import { cacheGet, cacheSet } from './cache.js';
+import { cacheGet, cacheSet, cacheClear } from './cache.js';
 
 const CLIENT_ID    = window.STRIDE_CONFIG?.stravaClientId ?? '';
 // Token exchange goes through the Cloudflare Worker in worker/, which holds the client secret.
@@ -28,29 +28,53 @@ export function isAuthenticated() {
   return t && t.access_token;
 }
 
+// Strava lets people untick permissions on its consent screen. Without an
+// activity scope the login succeeds but every activity request returns 401.
+export function hasActivityAccess() {
+  const scope = getToken()?.granted_scope;
+  return scope == null || /activity:read/.test(scope); // tokens from before this check: assume yes
+}
+
+export const MISSING_ACTIVITY_ACCESS =
+  'Strava didn\'t grant access to your activities. Click the Strava button to disconnect, ' +
+  'then reconnect and keep "View data about your activities" checked.';
+
+export async function disconnectStrava() {
+  localStorage.removeItem(TOKEN_KEY);
+  await cacheClear(); // cached activities belong to the old login
+  location.reload();
+}
+
+function startStravaLogin() {
+  const url = new URL('https://www.strava.com/oauth/authorize');
+  url.searchParams.set('client_id', CLIENT_ID);
+  url.searchParams.set('redirect_uri', REDIRECT_URI);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('scope', SCOPES);
+  url.searchParams.set('approval_prompt', 'force'); // always show the permission checkboxes
+  location.href = url.toString();
+}
+
 export async function initStrava() {
   const btn = document.getElementById('strava-auth-btn');
 
-  if (isAuthenticated()) {
-    btn.textContent = 'Strava Connected';
-    btn.disabled = true;
+  if (!isAuthenticated()) {
+    btn.addEventListener('click', startStravaLogin);
     return;
   }
 
+  btn.textContent = hasActivityAccess() ? 'Strava Connected' : 'Strava: reconnect needed';
+  btn.title = 'Click to disconnect Strava';
   btn.addEventListener('click', () => {
-    const url = new URL('https://www.strava.com/oauth/authorize');
-    url.searchParams.set('client_id', CLIENT_ID);
-    url.searchParams.set('redirect_uri', REDIRECT_URI);
-    url.searchParams.set('response_type', 'code');
-    url.searchParams.set('scope', SCOPES);
-    location.href = url.toString();
+    if (confirm('Disconnect Strava from Stride? You can reconnect right after.')) disconnectStrava();
   });
 }
 
 // Called on page load when Strava redirects back with ?code=
 export async function handleStravaCallback() {
   const params = new URLSearchParams(location.search);
-  const code = params.get('code');
+  const code  = params.get('code');
+  const scope = params.get('scope'); // what the person actually granted
   if (!code) return;
 
   // Clean up the URL
@@ -62,7 +86,7 @@ export async function handleStravaCallback() {
   }
 
   try {
-    saveToken(await requestToken({ code, grant_type: 'authorization_code' }));
+    saveToken({ ...(await requestToken({ code, grant_type: 'authorization_code' })), granted_scope: scope });
   } catch (err) {
     console.error('Strava token exchange failed:', err);
   }
@@ -99,8 +123,13 @@ export async function getAccessToken() {
 const BASE = 'https://www.strava.com/api/v3';
 
 async function apiFetch(path, params = {}) {
-  if (!getToken()) throw new Error('Not authenticated');
-  const token = await freshToken();
+  if (!getToken()) throw new Error('Not connected to Strava.');
+  let token;
+  try {
+    token = await freshToken();
+  } catch (err) {
+    throw new Error(`Couldn't refresh your Strava login through the worker (${err.message}).`);
+  }
 
   const url = new URL(BASE + path);
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
@@ -109,7 +138,23 @@ async function apiFetch(path, params = {}) {
     headers: { Authorization: `Bearer ${token.access_token}` },
   });
 
-  if (!res.ok) throw new Error(`Strava API ${res.status}: ${await res.text()}`);
+  if (!res.ok) {
+    const body = await res.text();
+    console.error(`[Stride] Strava API ${res.status} on ${path}:`, body);
+    if (res.status === 401 && /permission/i.test(body)) throw new Error(MISSING_ACTIVITY_ACCESS);
+    if (res.status === 401) throw new Error('Your Strava login is no longer valid. Click the Strava button to disconnect, then reconnect.');
+    if (res.status === 429) throw new Error('Strava rate limit reached — try again in 15 minutes.');
+    // Strava explains refusals as { errors: [{ resource, field, code }] }
+    let reason = '';
+    try {
+      reason = (JSON.parse(body).errors ?? []).map(e => [e.resource, e.field, e.code].filter(Boolean).join(' ')).join('; ');
+    } catch { /* not JSON */ }
+    if (res.status === 403 && /Application.*Inactive/i.test(reason)) {
+      throw new Error('Strava marked this API app "Inactive", so it can log in but not read data. ' +
+        'Check the app at strava.com/settings/api (Strava now reportedly requires a subscription for API access).');
+    }
+    throw new Error(`Strava API error ${res.status}${reason ? ` (${reason})` : ''}.`);
+  }
   return res.json();
 }
 
@@ -151,7 +196,15 @@ const FULL_RESYNC   = 7 * DAY;  // periodically refetch everything to pick up ed
 
 // Full activity history, newest first. After the first load only activities newer
 // than the latest cached one are fetched (usually a single request).
-export async function getAllActivities() {
+// Dashboard and route panel both ask on page load — share one sync
+let activitiesInFlight = null;
+
+export function getAllActivities() {
+  activitiesInFlight ??= syncActivities().finally(() => { activitiesInFlight = null; });
+  return activitiesInFlight;
+}
+
+async function syncActivities() {
   const key = cacheKey('activities');
   const cached = await cacheGet(key);
   const now = Date.now();

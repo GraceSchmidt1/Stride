@@ -2,7 +2,7 @@
 // Works for any location with OpenStreetMap coverage (Nashville, Kingsport, anywhere).
 import { nearestNode, haversine } from './graph.js';
 import { fetchOSMGraph } from './osm.js';
-import { isAuthenticated, getAllActivities } from './strava.js';
+import { isAuthenticated, hasActivityAccess, MISSING_ACTIVITY_ACCESS, getAllActivities } from './strava.js';
 
 const DEFAULT_CENTER = [36.1627, -86.7816]; // Nashville
 
@@ -40,6 +40,7 @@ export function initMap() {
 
   document.getElementById('generate-route-btn').addEventListener('click', onGenerateRoute);
   document.getElementById('export-gpx-btn').addEventListener('click', onExportGPX);
+  initRunHistoryUI();
 }
 
 // ── UI handlers ────────────────────────────────────────────────────────────
@@ -150,7 +151,9 @@ async function onGenerateRoute() {
     const metres = geojson.properties.distanceMetres;
     const parts = [`${(metres / 1609.34).toFixed(2)} mi · ${(metres / 1000).toFixed(2)} km`];
     if (ranEdge) parts.push(`${Math.round(newStreetShare(segments, ranEdge) * 100)}% streets you haven't run`);
-    else if (explore) parts.push('Connect Strava to explore new streets');
+    else if (explore) parts.push(isAuthenticated()
+      ? `Explore is off: ${historyError || 'no mapped runs found in your Strava history.'}`
+      : 'Connect Strava to explore new streets');
     if (note) parts.push(note);
     setRouteInfo(parts.join('\n'));
 
@@ -254,30 +257,49 @@ ${pts}
 `;
 }
 
-// ── Explore mode: which streets have you already run? ──────────────────────
+// ── Strava run history ─────────────────────────────────────────────────────
 //
-// Decodes each Strava activity's summary polyline onto a ~28 m grid. An edge
-// counts as "run" when its midpoint falls in a visited cell.
+// Loaded once per page from the IndexedDB-cached activity list (strava.js).
+// Each activity's summary polyline is decoded onto a ~28 m grid; a street
+// counts as "already run" when its midpoint falls in a visited cell.
 
-const CELL = 0.00025; // degrees
+const CELL          = 0.00025; // degrees
+const RUN_TYPES     = new Set(['Run', 'TrailRun']);
+const ON_FOOT_TYPES = new Set(['Run', 'TrailRun', 'Walk', 'Hike']);
+const TYPICAL_DAYS  = 42;
 
 const cellKey = (lat, lng) => `${Math.round(lat / CELL)},${Math.round(lng / CELL)}`;
 
-async function buildRanEdgeTest() {
-  if (!isAuthenticated()) return null;
-  let activities;
-  try {
-    activities = await getAllActivities();
-  } catch (err) {
-    console.warn('[Stride] Could not load run history for explore mode:', err);
-    return null;
-  }
+let historyPromise = null;
+let historyLayer   = null;
+let historyError   = '';
 
+export function loadRunHistory() {
+  if (!isAuthenticated()) return Promise.resolve(null);
+  historyPromise ??= buildRunHistory().catch(err => {
+    console.warn('[Stride] Could not load Strava run history:', err);
+    historyError = err.message;
+    historyPromise = null; // allow a retry on the next request
+    return null;
+  });
+  return historyPromise;
+}
+
+async function buildRunHistory() {
+  const activities = await getAllActivities();
   const cells = new Set();
+  const runs  = [];
+  const recentMiles = [];
+  const since = Date.now() - TYPICAL_DAYS * 86400_000;
+
   for (const a of activities) {
+    const type = a.sport_type ?? a.type;
+    if (RUN_TYPES.has(type) && Date.parse(a.start_date) > since) recentMiles.push(a.distance / 1609.34);
+
     const poly = a.map?.summary_polyline;
-    if (!poly || !['Run', 'Walk', 'Hike', 'TrailRun'].includes(a.sport_type ?? a.type)) continue;
+    if (!poly || !ON_FOOT_TYPES.has(type)) continue;
     const pts = decodePolyline(poly);
+    if (RUN_TYPES.has(type)) runs.push(pts);
     for (let i = 1; i < pts.length; i++) {
       // Summary polylines are simplified, so fill in points between vertices
       const [lat1, lng1] = pts[i - 1], [lat2, lng2] = pts[i];
@@ -288,12 +310,70 @@ async function buildRanEdgeTest() {
       }
     }
   }
-  if (!cells.size) return null;
 
-  return edge => {
-    const [[lng1, lat1], [lng2, lat2]] = edge.coords;
-    return cells.has(cellKey((lat1 + lat2) / 2, (lng1 + lng2) / 2));
+  recentMiles.sort((x, y) => x - y);
+  const median = recentMiles.length >= 3 ? recentMiles[Math.floor(recentMiles.length / 2)] : null;
+
+  return {
+    runs,
+    typicalMiles: median ? Math.max(0.5, Math.round(median * 2) / 2) : null,
+    ranEdge: cells.size ? edge => {
+      const [[lng1, lat1], [lng2, lat2]] = edge.coords;
+      return cells.has(cellKey((lat1 + lat2) / 2, (lng1 + lng2) / 2));
+    } : null,
   };
+}
+
+async function buildRanEdgeTest() {
+  return (await loadRunHistory())?.ranEdge ?? null;
+}
+
+// Route panel: Strava status line, typical-distance shortcut, past-runs overlay
+async function initRunHistoryUI() {
+  const status    = document.getElementById('route-strava');
+  const typical   = document.getElementById('typical-distance-btn');
+  const showRuns  = document.getElementById('route-history');
+
+  if (!isAuthenticated()) {
+    status.textContent = 'Connect Strava to use your run history in routes.';
+    showRuns.disabled = true;
+    return;
+  }
+
+  if (!hasActivityAccess()) {
+    status.textContent = MISSING_ACTIVITY_ACCESS;
+    showRuns.disabled = true;
+    return;
+  }
+
+  status.textContent = 'Loading your Strava runs…';
+  const history = await loadRunHistory();
+  if (!history) {
+    status.textContent = `Couldn't load your Strava runs: ${historyError}`;
+    showRuns.disabled = true;
+    return;
+  }
+  status.textContent = `Using ${history.runs.length} mapped runs from Strava.`;
+
+  if (history.typicalMiles) {
+    typical.hidden = false;
+    typical.textContent = `Use your typical run: ${history.typicalMiles} mi`;
+    typical.addEventListener('click', () => {
+      const unit = document.getElementById('route-unit').value;
+      const value = unit === 'km' ? +(history.typicalMiles * 1.60934).toFixed(1) : history.typicalMiles;
+      document.getElementById('route-distance').value = value;
+    });
+  }
+
+  showRuns.addEventListener('change', () => {
+    if (historyLayer) { map.removeLayer(historyLayer); historyLayer = null; }
+    if (!showRuns.checked) return;
+    const renderer = L.canvas({ padding: 0.5 });
+    historyLayer = L.layerGroup(history.runs.map(pts =>
+      L.polyline(pts, { renderer, color: '#4ea8de', weight: 2, opacity: 0.35, interactive: false })
+    )).addTo(map);
+    if (routeLayer) routeLayer.bringToFront();
+  });
 }
 
 // Google encoded polyline → [[lat, lng], …]
