@@ -34,4 +34,5 @@ async function run(mode, fn) {
 
 export const cacheGet   = key        => run('readonly',  s => s.get(key));
 export const cacheSet   = (key, val) => run('readwrite', s => s.put(val, key));
+export const cacheDelete = key       => run('readwrite', s => s.delete(key));
 export const cacheClear = ()         => run('readwrite', s => s.clear());

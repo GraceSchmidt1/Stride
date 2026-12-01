@@ -6,7 +6,7 @@
 // streets, footways, and paths when alternatives exist.
 
 import { haversine } from './graph.js';
-import { cacheGet, cacheSet } from './cache.js';
+import { cacheGet, cacheSet, cacheDelete } from './cache.js';
 
 // Public Overpass instances, tried in order — the main one is often busy (429/504)
 const OVERPASS_URLS = [
@@ -44,41 +44,71 @@ const SERVICE_COST = { driveway: 2.5, parking_aisle: 2.5, 'drive-through': 3.0 }
 const HIGHWAY_REGEX = `^(${Object.keys(ROAD_COST).join('|')})$`;
 const FOOT_OK = new Set(['yes', 'designated', 'permissive']);
 
-// In-memory graphs for this page load, plus raw road data in IndexedDB so a
-// reload (or a second visit) doesn't download the same area again
-const sessionCache = new Map();
-const STORED_TTL   = 14 * 24 * 60 * 60 * 1000; // road networks rarely change
-const SERVER_TIMEOUT = 25_000;
+// Downloaded areas are reused for any later route they fully cover — a
+// different distance, GPS drift, or toggling explore mode needs no new download.
+// Graphs live in memory for this page load; raw road data is kept in IndexedDB
+// so a reload or a later visit skips the download too.
+const sessionGraphs = new Map();               // key → graph
+const INDEX_KEY     = 'osm:index';             // [{ key, lat, lng, radius, at }]
+const STORED_TTL    = 14 * 24 * 60 * 60 * 1000; // road networks rarely change
+const MAX_STORED    = 8;
+const RADIUS_STEP   = 500;                     // round downloads up so nearby requests reuse them
+
+// Overpass can queue a big query behind others; give the main server real time
+const SERVER_TIMEOUTS = [90_000, 45_000, 45_000];
 
 // ── Public API ─────────────────────────────────────────────────────────────
 
 /**
- * Fetch an OSM road graph within `radiusMetres` of [lat, lng].
+ * Fetch an OSM road graph covering `radiusMetres` around [lat, lng].
  * Returns a Map<nodeId, {lat, lng, edges}> in the same format as graph.js.
  */
 export async function fetchOSMGraph(lat, lng, radiusMetres, { onProgress = () => {} } = {}) {
-  const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)},${Math.round(radiusMetres)}`;
-  if (sessionCache.has(cacheKey)) return sessionCache.get(cacheKey);
+  const now   = Date.now();
+  const index = ((await cacheGet(INDEX_KEY)) ?? []).filter(e => now - e.at < STORED_TTL);
 
-  let elements;
-  const stored = await cacheGet(`osm:${cacheKey}`);
-  if (stored && Date.now() - stored.at < STORED_TTL) {
-    elements = stored.elements;
-  } else {
-    const query = `[out:json][timeout:25];
-way["highway"~"${HIGHWAY_REGEX}"](around:${Math.round(radiusMetres)},${lat},${lng});
-out geom;`;
-    const data = await queryOverpass(query, onProgress);
-    // Keep only what graph building needs, to keep the stored copy small
-    elements = (data.elements ?? []).filter(e => e.type === 'way').map(({ type, tags, geometry }) => ({
-      type, geometry,
-      tags: { highway: tags?.highway, foot: tags?.foot, access: tags?.access, area: tags?.area, service: tags?.service },
-    }));
-    await cacheSet(`osm:${cacheKey}`, { at: Date.now(), elements });
+  // Smallest saved area that fully contains the requested circle
+  const covering = index
+    .filter(e => haversine(lat, lng, e.lat, e.lng) + radiusMetres <= e.radius)
+    .sort((x, y) => x.radius - y.radius)[0];
+
+  if (covering) {
+    if (sessionGraphs.has(covering.key)) return sessionGraphs.get(covering.key);
+    const stored = await cacheGet(covering.key);
+    if (stored?.elements) {
+      const g = buildOSMGraph({ elements: stored.elements });
+      sessionGraphs.set(covering.key, g);
+      return g;
+    }
+  }
+  // (In-memory graphs also work when IndexedDB is unavailable)
+  for (const [key, g] of sessionGraphs) {
+    const [kLat, kLng, kRad] = key.slice(4).split(',').map(Number);
+    if (haversine(lat, lng, kLat, kLng) + radiusMetres <= kRad) return g;
   }
 
+  const radius = Math.ceil(radiusMetres / RADIUS_STEP) * RADIUS_STEP;
+  const query = `[out:json][timeout:90];
+way["highway"~"${HIGHWAY_REGEX}"](around:${radius},${lat.toFixed(5)},${lng.toFixed(5)});
+out geom qt;`;
+  const data = await queryOverpass(query, onProgress);
+
+  // Keep only what graph building needs, to keep the stored copy small
+  const elements = (data.elements ?? []).filter(e => e.type === 'way').map(({ type, tags, geometry }) => ({
+    type, geometry,
+    tags: { highway: tags?.highway, foot: tags?.foot, access: tags?.access, area: tags?.area, service: tags?.service },
+  }));
+
+  const key = `osm:${lat.toFixed(5)},${lng.toFixed(5)},${radius}`;
   const g = buildOSMGraph({ elements });
-  sessionCache.set(cacheKey, g);
+  sessionGraphs.set(key, g);
+
+  // Save, evicting the oldest areas beyond MAX_STORED
+  index.push({ key, lat, lng, radius, at: now });
+  index.sort((x, y) => y.at - x.at);
+  for (const old of index.splice(MAX_STORED)) await cacheDelete(old.key);
+  await cacheSet(key, { elements });
+  await cacheSet(INDEX_KEY, index);
   return g;
 }
 
@@ -91,7 +121,7 @@ async function queryOverpass(query, onProgress) {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'data=' + encodeURIComponent(query),
-        signal: AbortSignal.timeout(SERVER_TIMEOUT),
+        signal: AbortSignal.timeout(SERVER_TIMEOUTS[i]),
       });
       if (res.ok) return await res.json();
       lastErr = new Error(`HTTP ${res.status}`);
@@ -105,7 +135,7 @@ async function queryOverpass(query, onProgress) {
 }
 
 export function clearOSMCache() {
-  sessionCache.clear();
+  sessionGraphs.clear();
 }
 
 // ── Graph construction ─────────────────────────────────────────────────────
