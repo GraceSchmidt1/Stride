@@ -17,8 +17,15 @@ let _prevKey      = '';   // serialized params key — reset avoidance when para
 export function initMap() {
   map = L.map('map').setView([36.1627, -86.7816], 13); // Nashville default view
 
-  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-    attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
+  // Esri dark gray canvas — no API key required (CARTO basemaps now require one)
+  const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas';
+  L.tileLayer(`${ESRI}/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`, {
+    attribution: 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors',
+    maxNativeZoom: 16,
+    maxZoom: 19,
+  }).addTo(map);
+  L.tileLayer(`${ESRI}/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}`, {
+    maxNativeZoom: 16,
     maxZoom: 19,
   }).addTo(map);
 

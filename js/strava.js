@@ -3,6 +3,8 @@
 //
 // Set stravaClientId in config.js (copied from config.example.js). Never hardcode it here.
 const CLIENT_ID    = window.STRIDE_CONFIG?.stravaClientId ?? '';
+// Token exchange goes through the Cloudflare Worker in worker/, which holds the client secret.
+const TOKEN_PROXY_URL = window.STRIDE_CONFIG?.tokenProxyUrl ?? '';
 const REDIRECT_URI = location.origin + location.pathname; // GitHub Pages URL
 const SCOPES        = 'read,activity:read_all';
 
@@ -49,13 +51,39 @@ export async function handleStravaCallback() {
   const code = params.get('code');
   if (!code) return;
 
-  // TODO: exchange code for token via a serverless proxy to keep CLIENT_SECRET off the client
-  // POST https://www.strava.com/oauth/token
-  // { client_id, client_secret, code, grant_type: 'authorization_code' }
-  console.warn('Strava OAuth callback — token exchange not yet implemented. See strava.js TODO.');
-
   // Clean up the URL
   history.replaceState({}, '', location.pathname);
+
+  if (!TOKEN_PROXY_URL) {
+    console.warn('[Stride] tokenProxyUrl not set — cannot complete Strava login. See worker/README.md.');
+    return;
+  }
+
+  try {
+    saveToken(await requestToken({ code, grant_type: 'authorization_code' }));
+  } catch (err) {
+    console.error('Strava token exchange failed:', err);
+  }
+}
+
+async function requestToken(params) {
+  const res = await fetch(TOKEN_PROXY_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) throw new Error(`Strava token ${res.status}: ${await res.text()}`);
+  return res.json();
+}
+
+// Access tokens expire after 6 hours; refresh when within a minute of expiry
+async function freshToken() {
+  const token = getToken();
+  if (token.expires_at * 1000 > Date.now() + 60_000 || !TOKEN_PROXY_URL) return token;
+  const refreshed = await requestToken({ refresh_token: token.refresh_token, grant_type: 'refresh_token' });
+  const merged = { ...token, ...refreshed };
+  saveToken(merged);
+  return merged;
 }
 
 // ── API helpers ────────────────────────────────────────────────────────────
@@ -63,8 +91,8 @@ export async function handleStravaCallback() {
 const BASE = 'https://www.strava.com/api/v3';
 
 async function apiFetch(path, params = {}) {
-  const token = getToken();
-  if (!token) throw new Error('Not authenticated');
+  if (!getToken()) throw new Error('Not authenticated');
+  const token = await freshToken();
 
   const url = new URL(BASE + path);
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));

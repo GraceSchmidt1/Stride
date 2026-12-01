@@ -15,8 +15,9 @@
   <link rel="stylesheet" href="css/style.css" />
 
   <!-- Default config (used on GitHub Pages) — overridden by config.js when present.
-       Strava client ID is public; the Claude key is entered in-browser and kept in localStorage. -->
-  <script>window.STRIDE_CONFIG = { stravaClientId: '238236', claudeApiKey: localStorage.getItem('stride_claude_key') || '' };</script>
+       Strava client ID and token proxy URL are public; the Claude key is entered in-browser and kept in localStorage.
+       Set tokenProxyUrl to your deployed worker/ URL (see worker/README.md). -->
+  <script>window.STRIDE_CONFIG = { stravaClientId: '238236', tokenProxyUrl: 'https://stride-strava-auth.stride-runs.workers.dev', claudeApiKey: localStorage.getItem('stride_claude_key') || '' };</script>
   <script src="config.js" onerror="console.warn('[Stride] config.js not found — Strava and Coach require API keys. See config.example.js.')"></script>
 </head>
 <body>
